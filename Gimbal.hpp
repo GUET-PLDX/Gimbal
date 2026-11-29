@@ -5,7 +5,7 @@
 module_description: Dual-Yaw gimbal controller with IMU feedback
 depends:
 - id: GUET-PLDX/CMD
-  ref: 30b443bb9cc17a9060e7bbba33c5169cf6837b2e
+  ref: 4c4c66bf69a184242a6390036e59ac7515d42287
 - id: GUET-PLDX/Motor
 - id: xrobot-org/BMI088
 === END MANIFEST === */
