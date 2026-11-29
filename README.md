@@ -57,4 +57,4 @@ bash tests/system_identify_host_regression.sh
 
 测试：整车工程 `tools/tests/gimbal_autoaim` 的 `yaw_joint_feedback` 用例，从真实 `Gimbal::Update()` 到 Topic 回调检查采样、时间戳和负载字节。
 
-产品 SD 上位选择全局 OP 与 COMMON，下位选择全局 AUTO 与普通 AUTO_AIM；SC 仅用于发射。视觉失效时普通 AUTO_AIM 回退遥控，摇杆 yaw 方向与 OP 一致。折展路径按实际底盘来源选择：导航失效后即使仍处于 AUTO，也采用 DualBoard 的遥控构型命令；来源切换沿用 control_revision 重置折展参考。
+产品 SC 上／中档选择 COMMON，下档独立选择普通 AUTO_AIM；SD 只选择底盘遥控／AUTONAV。视觉失效时普通 AUTO_AIM 回退遥控，摇杆 yaw 方向与 OP 一致。折展路径按实际底盘来源选择：导航失效后即使仍处于 AUTO，也采用 DualBoard 的遥控构型命令；来源切换沿用 control_revision 重置折展参考。

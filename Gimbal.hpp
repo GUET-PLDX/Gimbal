@@ -5,7 +5,7 @@
 module_description: Dual-Yaw gimbal controller with IMU feedback
 depends:
 - id: GUET-PLDX/CMD
-  ref: 2ddbb69d82b310cb2ff6d7231209e1023186a83a
+  ref: 30b443bb9cc17a9060e7bbba33c5169cf6837b2e
 - id: GUET-PLDX/Motor
 - id: xrobot-org/BMI088
 === END MANIFEST === */
@@ -968,7 +968,7 @@ class Gimbal {
 
   void SetMode(GimbalEvent event) {
     if (event == GimbalEvent::SET_MODE_AUTOPATROL &&
-        (cmd_.GetCtrlMode() != CMD::Mode::CMD_AUTO_CTRL ||
+        (cmd_.GetGimbalCtrlMode() != CMD::Mode::CMD_AUTO_CTRL ||
          !PARAM.patrol.big_yaw_euler_topic_name ||
          !PARAM.patrol.big_yaw_gyro_topic_name ||
          !std::isfinite(PARAM.patrol.big_yaw_period_s) ||
