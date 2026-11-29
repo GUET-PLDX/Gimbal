@@ -5,7 +5,7 @@
 module_description: Dual-Yaw gimbal controller with IMU feedback
 depends:
 - id: GUET-PLDX/CMD
-  ref: b0c8eed1a1b601361b5e1c7e63d5a79064cd4760
+  ref: 2ddbb69d82b310cb2ff6d7231209e1023186a83a
 - id: GUET-PLDX/Motor
 - id: xrobot-org/BMI088
 === END MANIFEST === */
@@ -22,12 +22,12 @@ depends:
 #include "SystemIdentify.hpp"
 #include "YawSmc.hpp"
 #include "event.hpp"
+#include "latest_snapshot.hpp"
 #include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "libxr_time.hpp"
-#include "pid.hpp"
 #include "mutex.hpp"
-#include "latest_snapshot.hpp"
+#include "pid.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
 #include "transform.hpp"
@@ -200,7 +200,8 @@ class Gimbal {
     auto cmd_callback = LibXR::Topic::Callback::Create(
         [](bool, Gimbal* gimbal, const CMD::GimbalCMD& data) {
           gimbal->latest_cmd_.Store(data);
-        }, this);
+        },
+        this);
     LibXR::Topic(LibXR::Topic::Find(PARAM.gimbal_cmd_topic_name))
         .RegisterCallback(cmd_callback);
     cmd_.GetEvent().Register(CMD::CMD_EVENT_LOST_CTRL, lost_ctrl_callback);
@@ -382,7 +383,8 @@ class Gimbal {
       constexpr uint64_t TIMESTAMP_MASK = (1ULL << 48U) - 1U;
       const uint64_t yaw_joint_us =
           motor_yaw_feedback_.received_time_us & TIMESTAMP_MASK;
-      topic_yaw_joint_.Publish(yaw_joint, LibXR::MicrosecondTimestamp(yaw_joint_us));
+      topic_yaw_joint_.Publish(yaw_joint,
+                               LibXR::MicrosecondTimestamp(yaw_joint_us));
     }
   }
 
@@ -494,7 +496,7 @@ class Gimbal {
       return;
     }
     const float yaw_delta = cmd_data_.yaw * dt_ * GIMBAL_MAX_SPEED;
-    target_world_yaw_ += operator_control ? yaw_delta : -yaw_delta;
+    target_world_yaw_ += yaw_delta;
     target_world_pitch_ += cmd_data_.pit * dt_ * GIMBAL_MAX_SPEED;
     target_yaw_rate_ref_ = 0.0f;
     target_yaw_accel_ref_ = 0.0f;
@@ -561,8 +563,9 @@ class Gimbal {
     };
 
     const auto selection = cmd_.GetControlSelection();
-    const bool manual_fold_control = PARAM.manual_configuration_interlock &&
-                                     selection.mode == CMD::Mode::CMD_OP_CTRL;
+    const bool manual_fold_control =
+        PARAM.manual_configuration_interlock &&
+        selection.chassis_source == CMD::ControlSource::CTRL_SOURCE_RC;
     if (PARAM.manual_configuration_interlock &&
         selection.revision != last_fold_control_revision_) {
       last_fold_control_revision_ = selection.revision;
@@ -965,7 +968,7 @@ class Gimbal {
 
   void SetMode(GimbalEvent event) {
     if (event == GimbalEvent::SET_MODE_AUTOPATROL &&
-        (cmd_.GetGimbalCtrlMode() != CMD::Mode::CMD_AUTO_CTRL ||
+        (cmd_.GetCtrlMode() != CMD::Mode::CMD_AUTO_CTRL ||
          !PARAM.patrol.big_yaw_euler_topic_name ||
          !PARAM.patrol.big_yaw_gyro_topic_name ||
          !std::isfinite(PARAM.patrol.big_yaw_period_s) ||
