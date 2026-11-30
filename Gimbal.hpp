@@ -951,9 +951,9 @@ class Gimbal {
            big_yaw_gyro_.z() * std::cos(big_yaw_euler_.Roll())) /
           std::cos(big_yaw_euler_.Pitch());
       if (estimate.sample_initialized) {
-        estimate.sample_dt_s = static_cast<float>(big_yaw_gyro_time_us_ -
-                                                  estimate.sample_time_us) *
-                               1e-6f;
+        estimate.sample_dt_s =
+            (LibXR::MicrosecondTimestamp(big_yaw_gyro_time_us_) -
+             LibXR::MicrosecondTimestamp(estimate.sample_time_us)).ToSecondf();
         estimate.previous_omega_rad_s = estimate.omega_rad_s;
         estimate.alpha_raw_rad_s2 =
             (omega - estimate.previous_omega_rad_s) / estimate.sample_dt_s;
