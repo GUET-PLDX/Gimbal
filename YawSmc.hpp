@@ -40,39 +40,40 @@ class YawSmc final {
       : config_(config), torque_limit_nm_(torque_limit_nm), cyclic_(cyclic) {}
 
   [[nodiscard]] float Calculate(const Reference& reference,
-                                const Feedback& feedback,
-                                float j_kg_m2) const {
-    const float error_rad = cyclic_
-                                ? LibXR::CycleValue<float>(feedback.theta_rad) -
-                                      reference.theta_rad
-                                : feedback.theta_rad - reference.theta_rad;
+                                const Feedback& feedback, float j_kg_m2,
+                                float extra_torque_nm = 0.0f) const {
+    const float error_rad =
+        cyclic_
+            ? LibXR::CycleValue<float>(feedback.theta_rad) - reference.theta_rad
+            : feedback.theta_rad - reference.theta_rad;
     const float abs_error_rad = std::fabs(error_rad);
-    if (abs_error_rad < config_.error_deadband_rad) {
-      return 0.0f;
+    float torque_nm = 0.0f;
+    if (!(abs_error_rad < config_.error_deadband_rad)) {
+      const float rate_error = feedback.omega_rad_s - reference.omega_rad_s;
+      const bool use_terminal =
+          config_.ftsmc_enable && config_.q > MIN_TERMINAL_EXPONENT_TERM &&
+          config_.p > MIN_TERMINAL_EXPONENT_TERM && config_.q < config_.p &&
+          config_.ftsmc_switch_rad > config_.error_deadband_rad &&
+          abs_error_rad >= config_.ftsmc_switch_rad;
+      float surface = config_.c * error_rad + rate_error;
+      float equivalent_accel = -config_.c * rate_error;
+      if (use_terminal) {
+        const float exponent = config_.q / config_.p;
+        const float signed_power =
+            std::copysign(std::pow(abs_error_rad, exponent), error_rad);
+        surface = rate_error + config_.c * signed_power;
+        equivalent_accel = -config_.c * exponent *
+                           std::pow(abs_error_rad, exponent - 1.0f) *
+                           rate_error;
+      }
+
+      torque_nm =
+          j_kg_m2 * (reference.alpha_rad_s2 + equivalent_accel -
+                     config_.k * surface - config_.epsilon * Sat(surface));
     }
 
-    const float rate_error = feedback.omega_rad_s - reference.omega_rad_s;
-    const bool use_terminal =
-        config_.ftsmc_enable && config_.q > MIN_TERMINAL_EXPONENT_TERM &&
-        config_.p > MIN_TERMINAL_EXPONENT_TERM && config_.q < config_.p &&
-        config_.ftsmc_switch_rad > config_.error_deadband_rad &&
-        abs_error_rad >= config_.ftsmc_switch_rad;
-    float surface = config_.c * error_rad + rate_error;
-    float equivalent_accel = -config_.c * rate_error;
-    if (use_terminal) {
-      const float exponent = config_.q / config_.p;
-      const float signed_power =
-          std::copysign(std::pow(abs_error_rad, exponent), error_rad);
-      surface = rate_error + config_.c * signed_power;
-      equivalent_accel =
-          -config_.c * exponent * std::pow(abs_error_rad, exponent - 1.0f) *
-          rate_error;
-    }
-
-    const float torque_nm =
-        j_kg_m2 * (reference.alpha_rad_s2 + equivalent_accel -
-                   config_.k * surface - config_.epsilon * Sat(surface));
-    return std::clamp(torque_nm, -torque_limit_nm_, torque_limit_nm_);
+    return std::clamp(torque_nm + extra_torque_nm, -torque_limit_nm_,
+                      torque_limit_nm_);
   }
 
  private:

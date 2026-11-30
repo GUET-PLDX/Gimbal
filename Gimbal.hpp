@@ -91,6 +91,38 @@ class Gimbal {
     const char* big_yaw_gyro_topic_name;
   };
 
+  struct YawDisturbanceParam {
+    bool enabled = false;
+    // Real 360_asm.urdf, fixed unfolded configuration; kg*m^2.
+    float a_kg_m2 = 0.00457634931052f;
+    float b_kg_m2 = -0.00126976799279f;
+    // Provisional values, NOT hardware calibration. Verify before enabling.
+    float small_yaw_sign = 1.0f;
+    float small_yaw_offset_rad = 0.0f;
+    float filter_time_constant_s = 0.02f;
+  };
+
+  struct YawDisturbanceStatus {
+    bool sample_initialized = false;
+    bool acceleration_ready = false;
+    uint64_t sample_time_us = 0;
+    float sample_dt_s = 0.0f;
+    float previous_omega_rad_s = 0.0f;
+    float omega_rad_s = 0.0f;
+    float alpha_raw_rad_s2 = 0.0f;
+    float alpha_filtered_rad_s2 = 0.0f;
+    float cad_angle_rad = 0.0f;
+    float tau_alpha_nm = 0.0f;
+    float tau_omega_nm = 0.0f;
+    float candidate_nm = 0.0f;
+    bool injecting = false;
+    float input_nm = 0.0f;
+    float command_nm = 0.0f;
+    bool torque_sent = false;
+    float last_sent_nm = 0.0f;
+    uint64_t last_sent_time_us = 0;
+  };
+
   struct Param {
     uint32_t task_stack_depth;
     ControlParam manual;
@@ -128,6 +160,7 @@ class Gimbal {
     const char* gimbal_cmd_topic_name;
     PatrolParam patrol;
     bool manual_configuration_interlock = false;
+    YawDisturbanceParam yaw_disturbance;
   };
 
   Gimbal(CMD& cmd, Motor& motor_pit, Motor& motor_yaw, Motor& motor_syaw,
@@ -168,8 +201,11 @@ class Gimbal {
                    .gyro_topic_name = "gimbal_gyro",
                    .gimbal_cmd_topic_name = "gimbal_cmd",
                    .patrol = {},
-                   .manual_configuration_interlock = false})
-      : cmd_(cmd),
+                   .manual_configuration_interlock = false,
+                   .yaw_disturbance = {false, 0.00457634931052f,
+                                       -0.00126976799279f, 1.0f, 0.0f, 0.02f}})
+      : yaw_disturbance_enabled_(param.yaw_disturbance.enabled),
+        cmd_(cmd),
         PARAM(param),
         manual_control_(PARAM.manual, PARAM),
         auto_aim_control_(PARAM.auto_aim, PARAM),
@@ -288,6 +324,8 @@ class Gimbal {
         }
         if (big_yaw_gyro_suber && big_yaw_gyro_suber->Available()) {
           gimbal->big_yaw_gyro_ = big_yaw_gyro_suber->GetData();
+          // Read the timestamp before rearming: it belongs to this payload.
+          gimbal->big_yaw_gyro_time_us_ = big_yaw_gyro_suber->GetTimestamp();
           gimbal->big_yaw_gyro_received_ = true;
           big_yaw_gyro_suber->StartWaiting();
         }
@@ -351,6 +389,8 @@ class Gimbal {
           fold_motor_feedback_.error_id == 0U &&
           lifter_feedback.position != Pldx::LifterPosition::MIDDLE;
     }
+    fold_position_ = lifter_feedback.position;
+    UpdateYawDisturbance();
     fold_feedback_topic_.Publish(lifter_feedback);
     if (PARAM.manual_configuration_interlock) {
       Pldx::ConfigurationFeedback feedback{
@@ -503,6 +543,10 @@ class Gimbal {
   }
 
   void Control() {
+    yaw_disturbance_.injecting = false;
+    yaw_disturbance_.input_nm = 0.0f;
+    yaw_disturbance_.command_nm = 0.0f;
+    yaw_disturbance_.torque_sent = false;
     if (waiting_remote_frame_) {
       motor_yaw_->Relax();
       motor_pit_->Relax();
@@ -556,6 +600,11 @@ class Gimbal {
         motor->ClearError();
       } else {
         motor->Control(command);
+        if (motor == motor_syaw_) {
+          yaw_disturbance_.torque_sent = true;
+          yaw_disturbance_.last_sent_nm = command.torque;
+          yaw_disturbance_.last_sent_time_us = LibXR::Timebase::GetMicroseconds();
+        }
       }
       if (motor == motor_yaw_) {
         big_yaw_relaxed_ = false;
@@ -708,6 +757,17 @@ class Gimbal {
 
   LibXR::Event& GetEvent() { return gimbal_event_; }
 
+  // Debug/bench access uses the same lock as the control thread and mode events.
+  void SetYawDisturbanceEnabled(bool enabled) {
+    LibXR::Mutex::LockGuard guard(control_mutex_);
+    yaw_disturbance_enabled_ = enabled;
+  }
+
+  YawDisturbanceStatus GetYawDisturbanceStatus() {
+    LibXR::Mutex::LockGuard guard(control_mutex_);
+    return yaw_disturbance_;
+  }
+
  private:
   bool FoldControlAvailable() const {
     return PARAM.fold_torque_limit_nm > 0.0F &&
@@ -762,6 +822,8 @@ class Gimbal {
   CMD::GimbalCMD cmd_data_{};
   LibXR::MicrosecondTimestamp last_online_time_{};
   float dt_ = 0.0f;
+  // Volatile permits an Ozone memory write while the firmware is running.
+  volatile bool yaw_disturbance_enabled_ = false;
 
   float target_world_yaw_ = 0.0f;
   float target_big_world_yaw_ = 0.0f;
@@ -778,12 +840,16 @@ class Gimbal {
   Eigen::Matrix<float, 3, 1> big_yaw_gyro_ = Eigen::Matrix<float, 3, 1>::Zero();
   bool big_yaw_euler_received_ = false;
   bool big_yaw_gyro_received_ = false;
+  uint64_t big_yaw_gyro_time_us_ = 0;
+  Pldx::LifterPosition fold_position_ = Pldx::LifterPosition::MIDDLE;
 
   float small_yaw_relative_angle_ = 0.0f;
   float pitch_relative_angle_ = 0.0f;
   Motor::Feedback motor_yaw_feedback_{};
   Motor::Feedback motor_syaw_feedback_{};
   Motor::Feedback motor_pit_feedback_{};
+
+  YawDisturbanceStatus yaw_disturbance_;
 
   bool big_yaw_relaxed_ = false;
 
@@ -874,6 +940,46 @@ class Gimbal {
                             std::max(pitch_bound_0, pitch_bound_1));
   }
 
+  void UpdateYawDisturbance() {
+    auto& estimate = yaw_disturbance_;
+    const auto& config = PARAM.yaw_disturbance;
+    if (big_yaw_gyro_received_ && big_yaw_euler_received_ &&
+        (!estimate.sample_initialized ||
+         big_yaw_gyro_time_us_ > estimate.sample_time_us)) {
+      const float omega =
+          (big_yaw_gyro_.y() * std::sin(big_yaw_euler_.Roll()) +
+           big_yaw_gyro_.z() * std::cos(big_yaw_euler_.Roll())) /
+          std::cos(big_yaw_euler_.Pitch());
+      if (estimate.sample_initialized) {
+        estimate.sample_dt_s = static_cast<float>(big_yaw_gyro_time_us_ -
+                                                  estimate.sample_time_us) *
+                               1e-6f;
+        estimate.previous_omega_rad_s = estimate.omega_rad_s;
+        estimate.alpha_raw_rad_s2 =
+            (omega - estimate.previous_omega_rad_s) / estimate.sample_dt_s;
+        const float gain =
+            estimate.sample_dt_s /
+            (config.filter_time_constant_s + estimate.sample_dt_s);
+        estimate.alpha_filtered_rad_s2 +=
+            gain * (estimate.alpha_raw_rad_s2 - estimate.alpha_filtered_rad_s2);
+        estimate.acceleration_ready = true;
+      }
+      estimate.omega_rad_s = omega;
+      estimate.sample_time_us = big_yaw_gyro_time_us_;
+      estimate.sample_initialized = true;
+    }
+    estimate.cad_angle_rad = config.small_yaw_sign * small_yaw_relative_angle_ +
+                             config.small_yaw_offset_rad;
+    const float sin_q = std::sin(estimate.cad_angle_rad);
+    const float cos_q = std::cos(estimate.cad_angle_rad);
+    estimate.tau_alpha_nm = (config.a_kg_m2 * cos_q - config.b_kg_m2 * sin_q) *
+                            estimate.alpha_filtered_rad_s2;
+    estimate.tau_omega_nm = (config.a_kg_m2 * sin_q + config.b_kg_m2 * cos_q) *
+                            estimate.omega_rad_s * estimate.omega_rad_s;
+    estimate.candidate_nm =
+        config.small_yaw_sign * (estimate.tau_alpha_nm + estimate.tau_omega_nm);
+  }
+
   void Solve(float& pit_output, float& yaw_output, float target_pit_angle,
              const LibXR::CycleValue<float>& target_yaw_angle, float dt) {
     auto& control =
@@ -899,6 +1005,13 @@ class Gimbal {
     pit_output = control.pid_pit_omega.Calculate(pitch_speed_ref,
                                                  measured_pitch_rate, dt);
 
+    yaw_disturbance_.injecting =
+        yaw_disturbance_enabled_ && yaw_disturbance_.acceleration_ready &&
+        fold_position_ == Pldx::LifterPosition::TOP &&
+        (current_mode_ == GimbalEvent::SET_MODE_COMMON ||
+         current_mode_ == GimbalEvent::SET_VISION_AUTO_AIM);
+    yaw_disturbance_.input_nm =
+        yaw_disturbance_.injecting ? yaw_disturbance_.candidate_nm : 0.0f;
     yaw_output = control.syaw_smc.Calculate(
         {.theta_rad = target_yaw_angle,
          .omega_rad_s = target_yaw_rate_ref_,
@@ -912,7 +1025,8 @@ class Gimbal {
                                gyro_data_.z() * std::cos(euler_.Roll())) /
                                   std::cos(euler_.Pitch())
                             : gyro_data_.z()},
-        PARAM.j_syaw);
+        PARAM.j_syaw, yaw_disturbance_.input_nm);
+    yaw_disturbance_.command_nm = yaw_output;
 
     control.last_pitch_position_speed = pitch_position_speed;
     control.pitch_reference_primed = true;
@@ -950,6 +1064,7 @@ class Gimbal {
     }
 
     if (active_axis == SystemIdentify::ActiveAxis::YAW) {
+      yaw_disturbance_.command_nm = command.torque;
       motor_control(motor_syaw_, motor_syaw_feedback_, command);
     } else {
       motor_syaw_->Relax();
