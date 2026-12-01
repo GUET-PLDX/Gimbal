@@ -603,7 +603,8 @@ class Gimbal {
         if (motor == motor_syaw_) {
           yaw_disturbance_.torque_sent = true;
           yaw_disturbance_.last_sent_nm = command.torque;
-          yaw_disturbance_.last_sent_time_us = LibXR::Timebase::GetMicroseconds();
+          yaw_disturbance_.last_sent_time_us =
+              LibXR::Timebase::GetMicroseconds();
         }
       }
       if (motor == motor_yaw_) {
@@ -757,7 +758,8 @@ class Gimbal {
 
   LibXR::Event& GetEvent() { return gimbal_event_; }
 
-  // Debug/bench access uses the same lock as the control thread and mode events.
+  // Debug/bench access uses the same lock as the control thread and mode
+  // events.
   void SetYawDisturbanceEnabled(bool enabled) {
     LibXR::Mutex::LockGuard guard(control_mutex_);
     yaw_disturbance_enabled_ = enabled;
@@ -953,7 +955,8 @@ class Gimbal {
       if (estimate.sample_initialized) {
         estimate.sample_dt_s =
             (LibXR::MicrosecondTimestamp(big_yaw_gyro_time_us_) -
-             LibXR::MicrosecondTimestamp(estimate.sample_time_us)).ToSecondf();
+             LibXR::MicrosecondTimestamp(estimate.sample_time_us))
+                .ToSecondf();
         estimate.previous_omega_rad_s = estimate.omega_rad_s;
         estimate.alpha_raw_rad_s2 =
             (omega - estimate.previous_omega_rad_s) / estimate.sample_dt_s;
