@@ -219,12 +219,6 @@ class Gimbal {
            PARAM.auto_aim_recenter_trigger_min_rad <= 0.0f &&
            PARAM.auto_aim_recenter_trigger_max_rad >= 0.0f &&
            PARAM.auto_aim_recenter_trigger_max_rad <= PARAM.small_yaw_max_rad);
-    auto lost_ctrl_callback = LibXR::Callback<uint32_t>::Create(
-        [](bool, Gimbal* gimbal, uint32_t) {
-          LibXR::Mutex::LockGuard guard(gimbal->control_mutex_);
-          gimbal->SetMode(GimbalEvent::SET_MODE_RELAX);
-        },
-        this);
     auto callback = LibXR::Callback<uint32_t>::Create(
         [](bool in_isr, Gimbal* gimbal, uint32_t event_id) {
           ASSERT(!in_isr);
@@ -240,11 +234,13 @@ class Gimbal {
         this);
     LibXR::Topic(LibXR::Topic::Find(PARAM.gimbal_cmd_topic_name))
         .RegisterCallback(cmd_callback);
-    cmd_.GetEvent().Register(CMD::CMD_EVENT_LOST_CTRL, lost_ctrl_callback);
-    for (uint32_t event = 0;
-         event <= static_cast<uint32_t>(GimbalEvent::SET_MODE_IDENTIFY);
-         ++event) {
-      gimbal_event_.Register(event, callback);
+    /* COMMON/AUTO_AIM/RELAX 只经 CMD 快照进入；事件入口保留巡逻、buff、
+       VISION_IDLE 与辨识。 */
+    for (const GimbalEvent event :
+         {GimbalEvent::SET_MODE_AUTOPATROL, GimbalEvent::SET_VISION_IDLE,
+          GimbalEvent::SET_VISION_SMALL_BUFF, GimbalEvent::SET_VISION_BIG_BUFF,
+          GimbalEvent::SET_MODE_IDENTIFY}) {
+      gimbal_event_.Register(static_cast<uint32_t>(event), callback);
     }
     thread_.Create(this, ThreadFunc, "GimbalThread", param.task_stack_depth,
                    PARAM.thread_priority);
@@ -297,6 +293,7 @@ class Gimbal {
       {
         LibXR::Mutex::LockGuard guard(gimbal->control_mutex_);
         gimbal->latest_cmd_.LoadLatest(gimbal->cmd_data_);
+        gimbal->ApplySelection();
         if (euler_suber.Available()) {
           gimbal->euler_ = euler_suber.GetData();
           gimbal->euler_.Pitch() *= -1.0f;
@@ -428,21 +425,20 @@ class Gimbal {
     }
   }
 
+  /* 独立云台选择与命令来自同一快照：周期开始应用，变化才进入模式。 */
+  void ApplySelection() {
+    if (cmd_data_.selection == selection_applied_) return;
+    selection_applied_ = cmd_data_.selection;
+    SetMode(cmd_data_.selection == CMD::GimbalSelection::RELAX
+                ? GimbalEvent::SET_MODE_RELAX
+            : cmd_data_.selection == CMD::GimbalSelection::AUTO_AIM
+                ? GimbalEvent::SET_VISION_AUTO_AIM
+                : GimbalEvent::SET_MODE_COMMON);
+  }
+
   void ParseCMD() {
-    const auto ctrl_mode = cmd_data_.control_mode;
-    /* COMMON 使用摇杆积分；旧视觉角尚未被新手动帧替换时先撤销输出。
-       AUTO 模式下的手动快照仍可沿用既有的操作员接管／视觉掉线回退。 */
-    waiting_remote_frame_ = current_mode_ == GimbalEvent::SET_MODE_COMMON &&
-                            ctrl_mode == CMD::Mode::CMD_AUTO_CTRL &&
-                            cmd_data_.ai_online;
-    if (waiting_remote_frame_) {
-      target_initialized_ = false;
-      return;
-    }
-    const bool operator_control = ctrl_mode == CMD::Mode::CMD_OP_CTRL;
-    if (operator_control && current_mode_ == GimbalEvent::SET_MODE_AUTOPATROL) {
-      SetMode(GimbalEvent::SET_MODE_COMMON);
-    }
+    const bool automatic =
+        cmd_data_.selection == CMD::GimbalSelection::AUTO_AIM;
     if (current_mode_ != GimbalEvent::SET_MODE_RELAX && !target_initialized_) {
       if (current_mode_ == GimbalEvent::SET_MODE_AUTOPATROL &&
           (!euler_received_ || !gyro_received_ || !big_yaw_euler_received_ ||
@@ -475,7 +471,7 @@ class Gimbal {
       return;
     }
     const bool ai_active =
-        ctrl_mode == CMD::Mode::CMD_AUTO_CTRL && cmd_data_.ai_online &&
+        automatic && cmd_data_.ai_online &&
         (current_mode_ == GimbalEvent::SET_VISION_AUTO_AIM ||
          current_mode_ == GimbalEvent::SET_VISION_SMALL_BUFF ||
          current_mode_ == GimbalEvent::SET_VISION_BIG_BUFF);
@@ -496,8 +492,8 @@ class Gimbal {
       target_yaw_accel_ref_ = cmd_data_.yaw_ddot;
       return;
     }
-    if (!operator_control &&
-        current_mode_ == GimbalEvent::SET_MODE_AUTOPATROL) {
+    /* 巡逻只在 AUTO_AIM 选择下进入，选择变化时已退出。 */
+    if (current_mode_ == GimbalEvent::SET_MODE_AUTOPATROL) {
       if (!std::isfinite(dt_) || dt_ <= 0.0f) {
         return;
       }
@@ -547,26 +543,9 @@ class Gimbal {
     yaw_disturbance_.input_nm = 0.0f;
     yaw_disturbance_.command_nm = 0.0f;
     yaw_disturbance_.torque_sent = false;
-    if (waiting_remote_frame_) {
-      motor_yaw_->Relax();
-      motor_pit_->Relax();
-      motor_syaw_->Relax();
-      motor_fold_->Relax();
-      big_yaw_relaxed_ = true;
-      fold_engaged_ = false;
-      fold_reference_rad_.reset();
-      fold_hold_rad_.reset();
-      manual_control_.Reset();
-      auto_aim_control_.Reset();
-      auto_aim_yaw_ = {};
-      topic_auto_aim_yaw_.Publish(auto_aim_yaw_);
-      return;
-    }
     const float big_yaw_angle = motor_yaw_feedback_.abs_angle;
     const bool ordinary_auto_aim =
-        current_mode_ == GimbalEvent::SET_VISION_AUTO_AIM &&
-        cmd_data_.control_mode == CMD::Mode::CMD_AUTO_CTRL &&
-        cmd_data_.ai_online;
+        current_mode_ == GimbalEvent::SET_VISION_AUTO_AIM && cmd_data_.ai_online;
     if (!ordinary_auto_aim) {
       auto_aim_yaw_ = {};
     } else {
@@ -822,6 +801,7 @@ class Gimbal {
   };
 
   CMD::GimbalCMD cmd_data_{};
+  CMD::GimbalSelection selection_applied_ = CMD::GimbalSelection::RELAX;
   LibXR::MicrosecondTimestamp last_online_time_{};
   float dt_ = 0.0f;
   // Volatile permits an Ozone memory write while the firmware is running.
@@ -866,7 +846,6 @@ class Gimbal {
 
   bool identify_boot_checked_ = false;
   bool identify_relax_lock_ = false;
-  bool waiting_remote_frame_ = false; /* SC 事件与命令尚未一致时撤销输出 */
 
   std::optional<Pldx::LifterPosition> fold_target_;
   std::optional<Pldx::ConfigurationFoldCommand> configuration_fold_;
@@ -1086,7 +1065,7 @@ class Gimbal {
 
   void SetMode(GimbalEvent event) {
     if (event == GimbalEvent::SET_MODE_AUTOPATROL &&
-        (cmd_.GetGimbalCtrlMode() != CMD::Mode::CMD_AUTO_CTRL ||
+        (cmd_data_.selection != CMD::GimbalSelection::AUTO_AIM ||
          !PARAM.patrol.big_yaw_euler_topic_name ||
          !PARAM.patrol.big_yaw_gyro_topic_name ||
          !std::isfinite(PARAM.patrol.big_yaw_period_s) ||
